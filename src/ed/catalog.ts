@@ -2,8 +2,9 @@ import { defineCatalog, type Catalog, type Operation } from "@bunizao/cli-kit/op
 import { z } from "zod";
 
 import { MCP_TOOL_CATALOG, type McpToolName } from "../mcp/catalog.js";
-import { lessonToMarkdown, slideToMarkdown, threadToMarkdown, validateSlideRange } from "../markdown.js";
-import { getThreads, summaryFields, threadResults, threadStats } from "./agent-threads.js";
+import { lessonToMarkdown, slideToMarkdown, validateSlideRange } from "../markdown.js";
+import { batchRead, preview } from "./batch.js";
+import { getThreads, selectedMarkdown, summaryFields, threadResults, threadStats } from "./agent-threads.js";
 import type { EdClient } from "./client.js";
 import { markdownToEdDocument } from "./document.js";
 import { listLessonFiles, listThreadFiles } from "./files.js";
@@ -46,12 +47,27 @@ export const COURSE_REFERENCE = z.union([
 const OUTPUT_BUDGET = z.number().int().min(512).max(1_000_000).optional().describe(
   "Maximum serialized JSON characters (UTF-16), including metadata. Enables metadata on lists."
 );
-const THREAD_LIST_SHAPE = {
+const BUDGET = {
   maxChars: OUTPUT_BUDGET,
+  maxTokens: z.number().int().min(512).max(1_000_000).optional().describe("Conservative token ceiling using UTF-8 bytes of the JSON result."),
+};
+const BATCH = {
+  ...BUDGET,
+  maxCharsPerItem: z.number().int().min(1).max(32000).default(4000).describe("Maximum characters per preview."),
+};
+const REPLY_OPTIONS = {
+  include: z.array(z.enum(["post", "answers", "comments", "staffAnswers", "endorsedAnswers"])).min(1).max(5)
+    .optional().describe("Sections for Markdown. Reply filters combine by union."),
+  prefer: z.enum(["staff", "endorsed"]).optional().describe("Sort these answers first before applying limits."),
+  maxAnswers: z.number().int().nonnegative().optional().describe("Maximum answers in Markdown."),
+  maxComments: z.number().int().nonnegative().optional().describe("Shared Markdown comment limit including nested replies."),
+};
+const THREAD_LIST_SHAPE = {
+  ...BUDGET,
   hasStaffAnswer: z.boolean().optional().describe("Filter by Ed's staff answer flag. Unknown flags match neither value."),
   unread: z.boolean().optional().describe("True for unseen threads only."),
   fields: z.array(z.enum(summaryFields)).min(1).max(summaryFields.length).optional().describe("Only these summary fields. Include id for follow-up reads."),
-  cursor: z.string().min(1).max(80).optional().describe("Resume with meta.nextCursor and the same filters. Omit offset."),
+  cursor: z.string().min(1).max(96).optional().describe("Resume with meta.nextCursor and the same filters. Omit offset."),
   includeMeta: z.boolean().optional().describe("Return {items, meta} with complete and stopReason. Use for exhaustive searches."),
   answered: z.boolean().optional().describe("True for answered, false for unanswered; omit for both."),
   category: z.string().trim().min(1).optional().describe("Exact top-level category as Ed shows it."),
@@ -147,6 +163,21 @@ export const ED_OPERATIONS: readonly EdOperation[] = [
   }), async (client, { courseId, queries }) => (await listGrades(client, courseId, queries)).map(projectGrade),
   ["courseId", "queries"]),
 
+  operation("get_lessons", "Read multiple lessons", "read", z.object({
+    ...BATCH,
+    lessonIds: z.array(LESSON_ID).min(1).max(20).describe("Lesson IDs in reading order."),
+    view: z.enum(["outline", "markdown"]).default("outline").describe("Outline or full lesson Markdown."),
+  }), async (client, input) => batchRead(input.lessonIds, input, async id =>
+    preview(id, lessonToMarkdown(await client.fetchLesson(id), { outline: input.view === "outline" }), input.maxCharsPerItem)
+  ), ["lessonIds"]),
+
+  operation("get_slides", "Read multiple slides", "read", z.object({
+    ...BATCH,
+    slideIds: z.array(SLIDE_ID).min(1).max(20).describe("Slide IDs in reading order."),
+  }), async (client, input) => batchRead(input.slideIds, input, async id =>
+    preview(id, slideToMarkdown(await client.fetchSlide(id)), input.maxCharsPerItem)
+  ), ["slideIds"]),
+
   operation("get_lesson", "Get lesson", "read", z.object({
     includeContent: z.boolean().optional().default(true).describe(
       "Include slide content (default true); set false for compact slide-ID discovery."
@@ -176,6 +207,8 @@ export const ED_OPERATIONS: readonly EdOperation[] = [
 
   operation("search_threads", "Search threads", "read", z.object({
     ...THREAD_LIST_SHAPE,
+    maxSnippets: z.number().int().min(1).max(5).optional().describe("Request up to five non-overlapping matching excerpts per thread."),
+    rankByRelevance: z.boolean().optional().describe("Rank each returned page by phrase and title matches."),
     includeSnippets: z.boolean().optional().describe("Add a short matching body or title excerpt, even with fields."),
     query: z.string().trim().min(1).describe("Words that must all appear (case-insensitive) in title or body."),
   }), async (client, input) =>
@@ -185,13 +218,16 @@ export const ED_OPERATIONS: readonly EdOperation[] = [
     .omit({ fields: true, includeMeta: true, limit: true })
     .extend({
       query: z.string().trim().min(1).optional().describe("Same title and body match as search_threads."),
-      groupBy: z.enum(["category", "type"]).optional().describe("Include counts by category or thread type."),
+      groupBy: z.enum(["category", "type", "day"]).optional().describe("Count by category, type or UTC creation day."),
+      top: z.number().int().min(1).max(10).optional().describe("Most replied-to threads on this page."),
+      responseSample: z.number().int().min(1).max(20).optional().describe("Fetch up to this many questions to measure first reply times."),
     }), async (client, input) => threadStats(client, threadSince(input)), ["courseId"]),
 
   operation("get_threads", "Read multiple threads", "read", z.object({
+    ...REPLY_OPTIONS,
     threadIds: z.array(z.number().int().positive()).min(1).max(20).describe("Global thread IDs, duplicates read once in first-seen order."),
     view: z.enum(["markdown", "triage", "staff"]).default("markdown").describe("Markdown previews, triage summaries, or staff answers and comments only."),
-    maxChars: OUTPUT_BUDGET,
+    ...BUDGET,
     maxCharsPerThread: z.number().int().min(1).max(8000).default(1500).describe("Per Markdown preview, in UTF-16 units."),
   }), getThreads, ["threadIds"]),
 
@@ -216,6 +252,7 @@ export const ED_OPERATIONS: readonly EdOperation[] = [
     projectActivity(await listCurrentActivity(client, { courseId, filterType, limit })), ["courseId"]),
 
   operation("read_thread", "Read thread", "read", z.object({
+    ...REPLY_OPTIONS,
     courseId: COURSE_REFERENCE.optional(),
     number: z.number().int().positive().optional().describe("Course-local thread #N (requires courseId)."),
     threadId: z.number().int().positive().optional().describe("Global thread ID (instead of courseId + number)."),
@@ -224,12 +261,13 @@ export const ED_OPERATIONS: readonly EdOperation[] = [
       ? courseId !== undefined && number !== undefined
       : courseId === undefined && number === undefined,
     { message: "Provide either threadId, or both courseId and number." }
-  ), async (client, { courseId, number, threadId }): Promise<string> => {
+  ), async (client, { courseId, number, threadId, ...options }): Promise<string> => {
     // The schema refinement guarantees exactly one of the two lookup forms.
     const thread = courseId !== undefined && number !== undefined
       ? await client.fetchCourseThread(await resolveCourseId(client, courseId), number)
       : await client.fetchThread(threadId!);
-    return threadToMarkdown(thread);
+    const { text, omitted } = selectedMarkdown(thread, options);
+    return omitted ? text + "\n[Reply limit reached]\n" : text;
   }),
 
   operation("read_lesson", "Read lesson", "read", z.object({

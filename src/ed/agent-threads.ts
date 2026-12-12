@@ -1,4 +1,5 @@
-import { EdApiError, EdAuthExpiredError, type EdClient } from "./client.js";
+import { batchRead, fits, preview } from "./batch.js";
+import type { EdClient } from "./client.js";
 import { scanThreads, type ScanOptions } from "./thread-scan.js";
 import { EdInputError, listThreads } from "./operations.js";
 import type { Comment, Thread } from "./models.js";
@@ -8,67 +9,106 @@ import { renderEdText, threadToMarkdown } from "../markdown.js";
 export const summaryFields = [
   "id", "number", "title", "type", "category", "courseId", "subcategory",
   "createdAt", "updatedAt", "metrics", "flags",
+  "metrics.voteCount", "metrics.replyCount", "metrics.viewCount", "metrics.starCount", "metrics.newReplyCount",
 ] as const;
 
-function searchSnippet(title: string, body: string, query: string) {
+function searchSnippets(title: string, body: string, query: string, limit: number) {
+  const hits: { source: string; text: string }[] = [];
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   for (const [source, value] of [["body", body], ["title", title]] as const) {
     const text = value.replace(/\s+/g, " ");
     const lower = text.toLowerCase();
-    const match = words.map(word => lower.indexOf(word)).find(index => index >= 0);
-    if (match === undefined) continue;
-    let start = Math.max(0, match - 60);
-    if (/[\uDC00-\uDFFF]/.test(text.charAt(start))) start--;
-    let end = Math.min(text.length, start + 200);
-    if (/[\uD800-\uDBFF]/.test(text.charAt(end - 1))) end--;
-    return { source, text: (start ? "…" : "") + text.slice(start, end) + (end < text.length ? "…" : "") };
+    let from = 0;
+    while (from < lower.length) {
+      let match = Infinity;
+      for (const word of words) {
+        const index = lower.indexOf(word, from);
+        if (index >= 0) match = Math.min(match, index);
+      }
+      if (!Number.isFinite(match)) break;
+      let start = Math.max(from, match - 60);
+      if (/[\uDC00-\uDFFF]/.test(text.charAt(start))) start--;
+      let end = Math.min(text.length, start + 200);
+      if (/[\uD800-\uDBFF]/.test(text.charAt(end - 1))) end--;
+      if (end <= from) break;
+      hits.push({ source, text: (start ? "…" : "") + text.slice(start, end) + (end < text.length ? "…" : "") });
+      if (hits.length >= limit) return hits;
+      from = end;
+    }
   }
+  return hits;
+}
+
+function selectFields(thread: Thread, fields?: readonly string[]) {
+  const summary = projectThreadSummary(thread);
+  if (!fields) return summary;
+  const item = Object.fromEntries(fields.filter(key => Object.hasOwn(summary, key)).map(key => [key, summary[key]]));
+  const metrics = fields.filter(key => key.startsWith("metrics.")).map(key => key.slice(8) as keyof Thread["metrics"]);
+  if (metrics.length && !fields.includes("metrics")) {
+    item.metrics = Object.fromEntries(metrics.map(key => [key, thread.metrics[key]]));
+  }
+  return item;
 }
 
 export async function threadResults(client: EdClient, options: ScanOptions & {
   fields?: readonly string[];
   maxChars?: number;
+  maxTokens?: number;
   includeMeta?: boolean;
   includeSnippets?: boolean;
+  maxSnippets?: number;
+  rankByRelevance?: boolean;
 }) {
-  const scan = options.includeMeta || options.cursor || options.maxChars ? await scanThreads(client, options) : undefined;
+  const scan = options.includeMeta || options.cursor || options.maxChars || options.maxTokens ? await scanThreads(client, options) : undefined;
   const threads = scan ? scan.rows.map(row => row.thread) : await listThreads(client, options);
-  const items = threads.map(thread => {
-    const summary = projectThreadSummary(thread);
-    const item = options.fields
-      ? Object.fromEntries(options.fields.filter(key => Object.hasOwn(summary, key)).map(key => [key, summary[key]]))
-      : summary;
-    if (options.includeSnippets && options.query) {
-      item.snippet = searchSnippet(thread.title, thread.document, options.query);
+  const query = options.query?.toLowerCase();
+  const entries = threads.map(thread => {
+    const item = selectFields(thread, options.fields);
+    if (query && (options.includeSnippets || options.maxSnippets)) {
+      const hits = searchSnippets(thread.title, thread.document, query, options.maxSnippets ?? 1);
+      if (options.maxSnippets) item.snippets = hits;
+      else item.snippet = hits[0];
     }
-    return item;
+    let score = 0;
+    if (query && options.rankByRelevance) {
+      const title = thread.title.toLowerCase();
+      score = Number(title.includes(query)) * 4 + Number(thread.document.toLowerCase().includes(query)) * 2
+        + query.split(/\s+/).filter(word => title.includes(word)).length;
+    }
+    return { item, score };
   });
+  // Rank only the consumed prefix so cursors stay in upstream order.
+  const render = (count: number) => entries.slice(0, count).sort((a, b) => b.score - a.score).map(row => row.item);
+  const items = render(entries.length);
   if (!scan) return items;
   const { stopReason } = scan;
   const complete = stopReason === "end";
   const result = { items, meta: { returned: items.length, complete, stopReason,
     ...(!complete && { nextCursor: await scan.cursorAt(scan.offset) }) } };
-  if (!options.maxChars || JSON.stringify(result).length <= options.maxChars) return result;
-
-  // Measure encoded rows, including JSON escaping. Sign only the chosen continuation.
-  const sizes = items.map(item => JSON.stringify(item).length);
-  let size = sizes.reduce((sum, length) => sum + length + 1, -1);
-  for (let count = items.length - 1; count > 0; count--) {
-    size -= sizes[count]! + 1;
-    const offset = scan.rows[count]!.offset;
-    const meta = { returned: count, complete: false, stopReason: "budget_limit",
-      nextCursor: offset + "." + (options.since?.getTime() ?? "x") + "." + "0".repeat(32) };
-    if (size + JSON.stringify({ items: [], meta }).length > options.maxChars) continue;
-    meta.nextCursor = await scan.cursorAt(offset);
-    const page = { items: items.slice(0, count), meta };
-    if (JSON.stringify(page).length <= options.maxChars) return page;
+  if (fits(result, options)) return result;
+  let low = 1, high = items.length - 1;
+  let best;
+  while (low <= high) {
+    const count = Math.floor((low + high) / 2);
+    const nextCursor = await scan.cursorAt(scan.rows[count]!.offset);
+    const page = { items: render(count), meta: {
+      returned: count, complete: false, stopReason: "budget_limit", nextCursor,
+    } };
+    if (fits(page, options)) {
+      best = page;
+      low = count + 1;
+    } else high = count - 1;
   }
-  throw new EdInputError("First result exceeds maxChars. Select fewer fields or increase maxChars.");
+  if (best) return best;
+  throw new EdInputError("First result exceeds the output budget. Select fewer fields or increase the budget.");
 }
 
 export async function threadStats(client: EdClient, options: Omit<ScanOptions, "limit"> & {
-  groupBy?: "category" | "type";
+  groupBy?: "category" | "type" | "day";
+  top?: number;
+  responseSample?: number;
   maxChars?: number;
+  maxTokens?: number;
 }) {
   const scan = await scanThreads(client, { ...options, limit: Infinity });
   const counts = { total: 0, questions: 0, answered: 0, unanswered: 0, unread: 0, staffAnswered: 0 };
@@ -83,20 +123,85 @@ export async function threadStats(client: EdClient, options: Omit<ScanOptions, "
     if (!thread.isSeen) counts.unread++;
     if (thread.isStaffAnswered) counts.staffAnswered++;
     if (options.groupBy) {
-      const key = thread[options.groupBy];
+      const date = Date.parse(thread.createdAt);
+      const key = options.groupBy === "day"
+        ? Number.isFinite(date) ? new Date(date).toISOString().slice(0, 10) : "unknown"
+        : thread[options.groupBy];
       groups.set(key, (groups.get(key) ?? 0) + 1);
     }
   }
+  const popular = options.top && scan.rows.map(({ thread }) => ({
+    id: thread.id, title: thread.title, replies: thread.metrics.replyCount, votes: thread.metrics.voteCount,
+  })).sort((a, b) => b.replies - a.replies || b.votes - a.votes).slice(0, options.top);
+  const response = options.responseSample && await firstReplies(client, scan.rows
+    .filter(({ thread }) => thread.type === "question").slice(0, options.responseSample).map(row => row.thread.id));
   const complete = scan.stopReason === "end";
   const result = {
     ...counts,
+    ...(popular && { popular }),
+    ...(response && { firstReply: response }),
     ...(options.groupBy && { groupBy: options.groupBy, groups: Object.fromEntries(groups) }),
     meta: { complete, stopReason: scan.stopReason, ...(!complete && { nextCursor: await scan.cursorAt(scan.offset) }) },
   };
-  if (options.maxChars && JSON.stringify(result).length > options.maxChars) {
-    throw new EdInputError("Grouped totals exceed maxChars. Omit groupBy or increase maxChars.");
+  if (!fits(result, options)) {
+    throw new EdInputError("Grouped totals exceed the output budget. Omit groupBy or increase the budget.");
   }
   return result;
+}
+
+async function firstReplies(client: EdClient, ids: number[]) {
+  const times: number[] = [];
+  const { errors } = await batchRead(ids, {}, async id => {
+    const thread = await client.fetchThread(id);
+    const start = Date.parse(thread.createdAt);
+    let first = Infinity;
+    for (const reply of [...thread.answers, ...thread.comments]) {
+      const at = Date.parse(reply.createdAt);
+      if (at >= start && reply.userId !== thread.userId) first = Math.min(first, at);
+    }
+    if (Number.isFinite(first)) times.push((first - start) / 1000);
+    return { id };
+  });
+  return { requested: ids.length, measured: times.length, failed: errors.length,
+    meanSeconds: times.length ? Math.round(times.reduce((a, b) => a + b, 0) / times.length) : null };
+}
+
+export interface ReplyOptions {
+  include?: ("post" | "answers" | "comments" | "staffAnswers" | "endorsedAnswers")[];
+  prefer?: "staff" | "endorsed";
+  maxAnswers?: number;
+  maxComments?: number;
+}
+
+export function selectedMarkdown(thread: Thread, options: ReplyOptions) {
+  const { include, prefer, maxAnswers, maxComments } = options;
+  if (!include && !prefer && maxAnswers === undefined && maxComments === undefined) {
+    return { text: threadToMarkdown(thread), omitted: false };
+  }
+  const parts = new Set<string>(include ?? ["post", "answers", "comments"]);
+  const answers = thread.answers.filter(answer => parts.has("answers")
+    || (parts.has("staffAnswers") && isStaff(answer.author))
+    || (parts.has("endorsedAnswers") && answer.isEndorsed));
+  if (prefer) {
+    const priority = (answer: Comment) => Number(prefer === "staff" ? isStaff(answer.author) : answer.isEndorsed);
+    answers.sort((a, b) => priority(b) - priority(a));
+  }
+  let left = maxComments ?? Infinity;
+  let omitted = answers.length > (maxAnswers ?? Infinity);
+  const select = (comments: Comment[]): Comment[] => {
+    if (!parts.has("comments")) return [];
+    const result: Comment[] = [];
+    for (const comment of comments) {
+      if (!left) { omitted = true; break; }
+      left--;
+      result.push({ ...comment, comments: select(comment.comments) });
+    }
+    return result;
+  };
+  const selected = answers.slice(0, maxAnswers).map(answer => ({ ...answer, comments: select(answer.comments) }));
+  const text = threadToMarkdown({ ...thread, answers: selected, comments: select(thread.comments) },
+    { includePost: parts.has("post") });
+  return { text, omitted };
 }
 
 function staffMarkdown(thread: Thread): string {
@@ -112,75 +217,23 @@ function staffMarkdown(thread: Thread): string {
   return replies.join("\n\n");
 }
 
-export async function getThreads(client: EdClient, options: {
+export async function getThreads(client: EdClient, options: ReplyOptions & {
   threadIds: number[];
   view: "triage" | "markdown" | "staff";
   maxCharsPerThread: number;
   maxChars?: number;
+  maxTokens?: number;
 }) {
-  const ids = [...new Set(options.threadIds)];
-  const read = async (id: number) => {
+  return batchRead(options.threadIds, options, async id => {
     const thread = await client.fetchThread(id);
     if (options.view === "triage") {
       return { id, number: thread.number, courseId: thread.courseId, title: thread.title,
         createdAt: thread.createdAt, endorsement: projectEndorsement(thread) };
     }
-    const text = options.view === "staff" ? staffMarkdown(thread) : threadToMarkdown(thread);
-    let end = Math.min(text.length, options.maxCharsPerThread);
-    // Keep surrogate pairs intact at the preview boundary.
-    if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]!)) end--;
-    return { id, markdown: text.slice(0, end), truncated: end < text.length };
-  };
-  const rows: Array<Awaited<ReturnType<typeof read>> | { id: number; error: string; status: number }> = [];
-  let next = 0;
-  let stopped = false;
-  async function worker() {
-    while (!stopped && next < ids.length) {
-      const index = next++;
-      const id = ids[index]!;
-      try {
-        rows[index] = await read(id);
-      } catch (error) {
-        if (!(error instanceof EdApiError) || error instanceof EdAuthExpiredError || error.kind === "base_url") {
-          stopped = true;
-          throw error;
-        }
-        rows[index] = { id, error: error.kind, status: error.statusCode };
-      }
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(4, ids.length) }, worker));
-  function payload(count: number) {
-    const selected = rows.slice(0, count);
-    const items = selected.filter(row => !("error" in row));
-    const errors = selected.filter(row => "error" in row);
-    return { items, errors, meta: { requested: ids.length, succeeded: items.length, failed: errors.length,
-      ...(count < ids.length && { stopReason: "budget_limit", remainingIds: ids.slice(count) }) } };
-  }
-  const budget = options.maxChars;
-  const full = payload(rows.length);
-  if (!budget || JSON.stringify(full).length <= budget) return full;
-  // Keep errors and successful rows in the same input prefix. Retry the suffix by ID.
-  for (let count = rows.length - 1; count > 0; count--) {
-    const page = payload(count);
-    if (JSON.stringify(page).length <= budget) return page;
-  }
-  const first = rows[0]!;
-  if ("markdown" in first && typeof first.markdown === "string") {
-    const original = first.markdown;
-    first.truncated = true;
-    first.markdown = "";
-    const page = payload(1);
-    const space = budget - JSON.stringify(page).length;
-    if (space >= 0) {
-      let length = 0;
-      for (const char of original) {
-        length += JSON.stringify(char).length - 2;
-        if (length > space) break;
-        first.markdown += char;
-      }
-      return page;
-    }
-  }
-  throw new EdInputError("First batch result exceeds maxChars. Increase maxChars or request fewer IDs.");
+    if (options.view === "staff") return preview(id, staffMarkdown(thread), options.maxCharsPerThread);
+    const { text, omitted } = selectedMarkdown(thread, options);
+    const result = preview(id, text, options.maxCharsPerThread);
+    if (omitted) result.truncated = true;
+    return result;
+  });
 }

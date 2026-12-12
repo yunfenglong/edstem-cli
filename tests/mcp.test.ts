@@ -88,6 +88,19 @@ describe("stdio MCP adapter", () => {
     });
   });
 
+  it("applies a configurable server budget with per-call overrides", async () => {
+    const fetch = vi.fn<FetchLike>().mockImplementation(async () => Response.json({
+      slide: { title: "A".repeat(800) },
+    }));
+    const client = await connectServer(createEdMcpServer({
+      canWrite: () => false, getClient: () => new EdClient({ fetch, token: "fixture" }), defaultMaxTokens: "512",
+    }));
+    for (const maxTokens of [undefined, 2000]) {
+      const result = await client.callTool({ name: "get_slides", arguments: { slideIds: [1], maxTokens } });
+      expect(parseToolResult(result)).toMatchObject({ items: [{ truncated: !maxTokens }] });
+    }
+  });
+
   it("budgets the serialized page and resumes at the first omitted match", async () => {
     const threads = [1, 2, 3].map(id => ({ id, title: '"'.repeat(130) }));
     const fetch = vi.fn<FetchLike>().mockImplementation(async url => Response.json({
@@ -138,7 +151,7 @@ describe("stdio MCP adapter", () => {
   it("continues capped stats without counting the first page twice", async () => {
     const fetch = vi.fn<FetchLike>().mockImplementation(async url => {
       const offset = Number(new URL(String(url)).searchParams.get("offset"));
-      return Response.json({ threads: Array.from({ length: offset === 1000 ? 1 : 100 },
+      return Response.json({ threads: Array.from({ length: Math.min(100, 1001 - offset) },
         (_, index) => ({ id: offset + index + 1, type: "post" })) });
     });
     const client = await connect(new EdClient({ fetch, token: "test-token" }));
