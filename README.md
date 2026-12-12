@@ -59,6 +59,32 @@ Ask in plain language, or run the command yourself:
 
 `UNIT` is the course ID or code as Ed shows it. Writes always show a plan and ask first.
 
+## Reviewing threads with MCP
+
+Call `list_threads` or `search_threads` with `includeMeta: true` to distinguish a complete search from one that stopped at a limit. For example, to find unread threads with a small response, pass
+
+```json
+{"courseId":100,"unread":true,"fields":["id","title"],"limit":20,"includeMeta":true}
+```
+
+The result contains `items` and `meta`. Only `stopReason: "end"` confirms completion from the requested offset. A full result set (`result_limit`) may have more matches. A capped scan (`scan_limit`) may have missed matches even if it returned zero items. To continue, pass `meta.nextCursor` as `cursor` with the same filters, course and credentials, omitting `offset`. Repeat until complete, even after an empty page. Relative dates keep their original cutoff. Ed uses live offsets, so changes during a scan can shift rows. Deduplicate by global ID. Calls without metadata, budget or cursor retain the original array response.
+
+On `search_threads`, set `includeSnippets: true` to add a matching excerpt from the body or title alongside the selected fields. This uses the list response without fetching individual threads.
+
+Use `hasStaffAnswer` on lists and searches to filter by Ed’s explicit staff answer flag. Unknown flags match neither value. For staff replies alone, pass `view: "staff"` to `get_threads`. This includes identifiable staff comments even under student replies. An empty preview means no staff replies could be identified.
+
+Pass the global IDs to `get_threads` in batches of up to 20.
+
+```json
+{"threadIds":[5001,5002],"view":"markdown","maxCharsPerThread":1500}
+```
+
+Duplicate IDs count once. Check `errors` for individual failures and use `read_thread` for any preview marked `truncated`. The preview limit is 1–8,000 UTF-16 units per thread (default 1,500). Use `view: "triage"` for titles, dates and staff reply indicators without message bodies.
+
+Set `maxChars` (512–1,000,000) on `list_threads`, `search_threads` or `get_threads` to cap the entire JSON payload in UTF-16 units, including escapes and metadata. This excludes the MCP transport envelope. Resume a limited list with `meta.nextCursor` or retry a batch with `meta.remainingIds`. If a single structured row cannot fit, reduce the fields or increase the budget.
+
+For counts only, use `get_thread_stats` with the same course and filters, an optional `query` and optional `groupBy` (`category` or `type`). Answered and unanswered counts cover questions only. Unread and staff-answered counts require explicit Ed flags. Each call counts up to ten pages of 100 threads. Add the counts from each continuation until `meta.complete` is true. A live forum can change between requests.
+
 ## Learn more
 
 - [Install and sign in](https://unicorn.tuuhub.com/docs/edstem/install)

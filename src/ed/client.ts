@@ -699,6 +699,16 @@ export class EdClient {
     return { ...payload, fromCache: false };
   }
 
+  /** Bind continuation positions to this Ed token and region without storing server state. */
+  async threadCursorTag(payload: string): Promise<string> {
+    const encoder = new TextEncoder();
+    const key = await crypto.subtle.importKey("raw", encoder.encode(this.token),
+      { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const message = JSON.stringify(["ed-thread-v1", this.apiBaseUrl, payload]);
+    const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(message));
+    return Array.from(new Uint8Array(signature, 0, 16), byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+
   async fetchThreads(
     courseId: number,
     options: { fresh?: boolean; limit?: number; offset?: number; sort?: string } = {}
@@ -1208,6 +1218,7 @@ function parseThread(
     id: asInt(data.id),
     isAnonymous: Boolean(data.is_anonymous),
     isAnswered: Boolean(data.is_answered),
+    isStaffAnswered: typeof data.is_staff_answered === "boolean" ? data.is_staff_answered : undefined,
     isEndorsed: Boolean(data.is_endorsed),
     isLocked: Boolean(data.is_locked),
     isPinned: Boolean(data.is_pinned),

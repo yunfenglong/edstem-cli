@@ -3,6 +3,7 @@ import { z } from "zod";
 
 import { MCP_TOOL_CATALOG, type McpToolName } from "../mcp/catalog.js";
 import { lessonToMarkdown, slideToMarkdown, threadToMarkdown, validateSlideRange } from "../markdown.js";
+import { getThreads, summaryFields, threadResults, threadStats } from "./agent-threads.js";
 import type { EdClient } from "./client.js";
 import { markdownToEdDocument } from "./document.js";
 import { listLessonFiles, listThreadFiles } from "./files.js";
@@ -13,7 +14,6 @@ import {
   listCurrentActivity,
   listGrades,
   listLessons,
-  listThreads,
   parseSinceValue,
   readLessons,
   resolveCourseId,
@@ -30,7 +30,6 @@ import {
   projectQuestionResponse,
   projectSlide,
   projectThreadDetail,
-  projectThreadSummary,
   projectGrade,
 } from "./projections.js";
 
@@ -44,7 +43,16 @@ export const COURSE_REFERENCE = z.union([
   z.number().int().positive(),
   z.string().trim().min(1),
 ]).describe("Course ID, unit code as Ed shows it, or unit name.");
+const OUTPUT_BUDGET = z.number().int().min(512).max(1_000_000).optional().describe(
+  "Maximum serialized JSON characters (UTF-16), including metadata. Enables metadata on lists."
+);
 const THREAD_LIST_SHAPE = {
+  maxChars: OUTPUT_BUDGET,
+  hasStaffAnswer: z.boolean().optional().describe("Filter by Ed's staff answer flag. Unknown flags match neither value."),
+  unread: z.boolean().optional().describe("True for unseen threads only."),
+  fields: z.array(z.enum(summaryFields)).min(1).max(summaryFields.length).optional().describe("Only these summary fields. Include id for follow-up reads."),
+  cursor: z.string().min(1).max(80).optional().describe("Resume with meta.nextCursor and the same filters. Omit offset."),
+  includeMeta: z.boolean().optional().describe("Return {items, meta} with complete and stopReason. Use for exhaustive searches."),
   answered: z.boolean().optional().describe("True for answered, false for unanswered; omit for both."),
   category: z.string().trim().min(1).optional().describe("Exact top-level category as Ed shows it."),
   courseId: COURSE_REFERENCE,
@@ -102,6 +110,7 @@ function operation<S extends z.ZodType<Record<string, unknown>>>(
 
 const threadSince = <T extends { since?: string | undefined }>({ since, ...rest }: T) => ({
   ...rest,
+  sinceInput: since,
   since: since ? parseSinceValue(since) : undefined,
 });
 
@@ -163,13 +172,28 @@ export const ED_OPERATIONS: readonly EdOperation[] = [
     projectSlide(await client.fetchSlide(slideId)), ["slideId"]),
 
   operation("list_threads", "List threads", "read", z.object(THREAD_LIST_SHAPE), async (client, input) =>
-    (await listThreads(client, threadSince(input))).map(projectThreadSummary), ["courseId"]),
+    threadResults(client, threadSince(input)), ["courseId"]),
 
   operation("search_threads", "Search threads", "read", z.object({
     ...THREAD_LIST_SHAPE,
+    includeSnippets: z.boolean().optional().describe("Add a short matching body or title excerpt, even with fields."),
     query: z.string().trim().min(1).describe("Words that must all appear (case-insensitive) in title or body."),
   }), async (client, input) =>
-    (await listThreads(client, threadSince(input))).map(projectThreadSummary), ["courseId", "query"]),
+    threadResults(client, threadSince(input)), ["courseId", "query"]),
+
+  operation("get_thread_stats", "Count matching threads", "read", z.object(THREAD_LIST_SHAPE)
+    .omit({ fields: true, includeMeta: true, limit: true })
+    .extend({
+      query: z.string().trim().min(1).optional().describe("Same title and body match as search_threads."),
+      groupBy: z.enum(["category", "type"]).optional().describe("Include counts by category or thread type."),
+    }), async (client, input) => threadStats(client, threadSince(input)), ["courseId"]),
+
+  operation("get_threads", "Read multiple threads", "read", z.object({
+    threadIds: z.array(z.number().int().positive()).min(1).max(20).describe("Global thread IDs, duplicates read once in first-seen order."),
+    view: z.enum(["markdown", "triage", "staff"]).default("markdown").describe("Markdown previews, triage summaries, or staff answers and comments only."),
+    maxChars: OUTPUT_BUDGET,
+    maxCharsPerThread: z.number().int().min(1).max(8000).default(1500).describe("Per Markdown preview, in UTF-16 units."),
+  }), getThreads, ["threadIds"]),
 
   operation("get_thread", "Get thread", "read", z.object({
     includeHtml: INCLUDE_HTML,
