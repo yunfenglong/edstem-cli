@@ -3,12 +3,12 @@ import { compileThreadFilter } from "./filter.js";
 import type { Thread } from "./models.js";
 import { EdInputError, passedSince, resolveCourseId, type ThreadListOptions } from "./operations.js";
 
-export type ScanOptions = ThreadListOptions & { cursor?: string; sinceInput?: string };
+export type ScanOptions = ThreadListOptions & { cursor?: string; fresh?: boolean; sinceInput?: string };
 
 // Walk raw positions so a sparse match or a partial page never skips the remaining rows.
 // Fresh pages avoid combining a cached first offset with live later offsets.
 export async function scanThreads(client: EdClient, options: ScanOptions) {
-  const courseId = await resolveCourseId(client, options.courseId);
+  const courseId = await resolveCourseId(client, options.courseId, { fresh: options.fresh });
   const scope = JSON.stringify([courseId, options.sort, options.query, options.sinceInput,
     options.category, options.subcategory, options.threadType, options.answered,
     options.unread, options.hasStaffAnswer]);
@@ -22,7 +22,7 @@ export async function scanThreads(client: EdClient, options: ScanOptions) {
     const position = rawOffset + "." + cutoff + "." + previous;
     if (offset || !/^\d{1,16}\.(-?\d{1,16}|x)\.\d{1,16}\.[a-f0-9]{32}$/.test(options.cursor)
       || !Number.isSafeInteger(Number(rawOffset)) || tag !== await sign(position)) {
-      throw new EdInputError("Invalid cursor. Reuse the same filters and course without offset.");
+      throw new EdInputError("Invalid cursor. Reuse the same filters and course without offset.", { code: "INVALID_CURSOR" });
     }
     // Re-read the boundary. New posts inserted above it should not replay the last page.
     offset = Number(rawOffset) - 1;
@@ -44,7 +44,7 @@ export async function scanThreads(client: EdClient, options: ScanOptions) {
     const pageLength = threads.length;
     if (anchor !== undefined) {
       const boundary = threads.findIndex(thread => thread.id === anchor);
-      if (boundary < 0) throw new EdInputError("Cursor boundary moved or disappeared. Restart this scan.");
+      if (boundary < 0) throw new EdInputError("Cursor boundary moved or disappeared. Restart this scan.", { code: "INVALID_CURSOR" });
       offset += boundary + 1;
       seen.add(anchor);
       anchor = undefined;

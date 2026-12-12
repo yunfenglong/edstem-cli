@@ -52,6 +52,8 @@ function selectFields(thread: Thread, fields?: readonly string[]) {
 
 export async function threadResults(client: EdClient, options: ScanOptions & {
   fields?: readonly string[];
+  includeUrl?: boolean;
+  format?: "objects" | "compact";
   maxChars?: number;
   maxTokens?: number;
   includeMeta?: boolean;
@@ -59,11 +61,12 @@ export async function threadResults(client: EdClient, options: ScanOptions & {
   maxSnippets?: number;
   rankByRelevance?: boolean;
 }) {
-  const scan = options.includeMeta || options.cursor || options.maxChars || options.maxTokens ? await scanThreads(client, options) : undefined;
+  const scan = options.fresh || options.includeMeta || options.cursor || options.maxChars || options.maxTokens ? await scanThreads(client, options) : undefined;
   const threads = scan ? scan.rows.map(row => row.thread) : await listThreads(client, options);
   const query = options.query?.toLowerCase();
   const entries = threads.map(thread => {
     const item = selectFields(thread, options.fields);
+    if (options.includeUrl) item.url = client.threadUrl(thread);
     if (query && (options.includeSnippets || options.maxSnippets)) {
       const hits = searchSnippets(thread.title, thread.document, query, options.maxSnippets ?? 1);
       if (options.maxSnippets) item.snippets = hits;
@@ -80,10 +83,16 @@ export async function threadResults(client: EdClient, options: ScanOptions & {
   // Rank only the consumed prefix so cursors stay in upstream order.
   const render = (count: number) => entries.slice(0, count).sort((a, b) => b.score - a.score).map(row => row.item);
   const items = render(entries.length);
-  if (!scan) return items;
+  const encode = (values: Record<string, unknown>[]) => {
+    if (options.format !== "compact") return { items: values };
+    const requested = options.fields?.map(key => key.split(".")[0]!);
+    const columns = [...new Set([...(requested ?? []), ...values.flatMap(value => Object.keys(value))])];
+    return { columns, rows: values.map(value => columns.map(key => value[key] ?? null)) };
+  };
+  if (!scan || !(options.includeMeta || options.cursor || options.maxChars || options.maxTokens)) return options.format === "compact" ? encode(items) : items;
   const { stopReason } = scan;
   const complete = stopReason === "end";
-  const result = { items, meta: { returned: items.length, complete, stopReason,
+  const result = { ...encode(items), meta: { returned: items.length, complete, stopReason,
     ...(!complete && { nextCursor: await scan.cursorAt(scan.offset) }) } };
   if (fits(result, options)) return result;
   let low = 1, high = items.length - 1;
@@ -91,7 +100,7 @@ export async function threadResults(client: EdClient, options: ScanOptions & {
   while (low <= high) {
     const count = Math.floor((low + high) / 2);
     const nextCursor = await scan.cursorAt(scan.rows[count]!.offset);
-    const page = { items: render(count), meta: {
+    const page = { ...encode(render(count)), meta: {
       returned: count, complete: false, stopReason: "budget_limit", nextCursor,
     } };
     if (fits(page, options)) {
@@ -100,7 +109,7 @@ export async function threadResults(client: EdClient, options: ScanOptions & {
     } else high = count - 1;
   }
   if (best) return best;
-  throw new EdInputError("First result exceeds the output budget. Select fewer fields or increase the budget.");
+  throw new EdInputError("First result exceeds the output budget. Select fewer fields or increase the budget.", { code: "BUDGET_TOO_SMALL" });
 }
 
 export async function threadStats(client: EdClient, options: Omit<ScanOptions, "limit"> & {
@@ -133,7 +142,7 @@ export async function threadStats(client: EdClient, options: Omit<ScanOptions, "
   const popular = options.top && scan.rows.map(({ thread }) => ({
     id: thread.id, title: thread.title, replies: thread.metrics.replyCount, votes: thread.metrics.voteCount,
   })).sort((a, b) => b.replies - a.replies || b.votes - a.votes).slice(0, options.top);
-  const response = options.responseSample && await firstReplies(client, scan.rows
+  const response = options.responseSample && await firstReplies(client, options.fresh, scan.rows
     .filter(({ thread }) => thread.type === "question").slice(0, options.responseSample).map(row => row.thread.id));
   const complete = scan.stopReason === "end";
   const result = {
@@ -144,15 +153,15 @@ export async function threadStats(client: EdClient, options: Omit<ScanOptions, "
     meta: { complete, stopReason: scan.stopReason, ...(!complete && { nextCursor: await scan.cursorAt(scan.offset) }) },
   };
   if (!fits(result, options)) {
-    throw new EdInputError("Grouped totals exceed the output budget. Omit groupBy or increase the budget.");
+    throw new EdInputError("Grouped totals exceed the output budget. Omit groupBy or increase the budget.", { code: "BUDGET_TOO_SMALL" });
   }
   return result;
 }
 
-async function firstReplies(client: EdClient, ids: number[]) {
+async function firstReplies(client: EdClient, fresh: boolean | undefined, ids: number[]) {
   const times: number[] = [];
   const { errors } = await batchRead(ids, {}, async id => {
-    const thread = await client.fetchThread(id);
+    const thread = await client.fetchThread(id, { fresh });
     const start = Date.parse(thread.createdAt);
     let first = Infinity;
     for (const reply of [...thread.answers, ...thread.comments]) {
@@ -219,20 +228,23 @@ function staffMarkdown(thread: Thread): string {
 
 export async function getThreads(client: EdClient, options: ReplyOptions & {
   threadIds: number[];
+  fresh?: boolean;
+  includeUrl?: boolean;
   view: "triage" | "markdown" | "staff";
   maxCharsPerThread: number;
   maxChars?: number;
   maxTokens?: number;
 }) {
   return batchRead(options.threadIds, options, async id => {
-    const thread = await client.fetchThread(id);
+    const thread = await client.fetchThread(id, { fresh: options.fresh });
+    const source = options.includeUrl ? { url: client.threadUrl(thread) } : {};
     if (options.view === "triage") {
-      return { id, number: thread.number, courseId: thread.courseId, title: thread.title,
+      return { id, ...source, number: thread.number, courseId: thread.courseId, title: thread.title,
         createdAt: thread.createdAt, endorsement: projectEndorsement(thread) };
     }
-    if (options.view === "staff") return preview(id, staffMarkdown(thread), options.maxCharsPerThread);
+    if (options.view === "staff") return { ...source, ...preview(id, staffMarkdown(thread), options.maxCharsPerThread) };
     const { text, omitted } = selectedMarkdown(thread, options);
-    const result = preview(id, text, options.maxCharsPerThread);
+    const result = { ...source, ...preview(id, text, options.maxCharsPerThread) };
     if (omitted) result.truncated = true;
     return result;
   });
